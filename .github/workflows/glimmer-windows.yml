@@ -14,16 +14,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install CUDA 13.5.1
-        shell: pwsh
-        run: |
-          $url = 'https://developer.download.nvidia.com/compute/cuda/13.5.1/local_installers/cuda_13.5.1_windows.exe'
-          $exe = "$env:TEMP\cuda_13.5.1_windows.exe"
-          Invoke-WebRequest -Uri $url -OutFile $exe
-          & $exe -s -n
-          $bin = 'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.5\bin'
-          if (-not (Test-Path "$bin\nvcc.exe")) { throw "nvcc not installed at $bin" }
-          Add-Content $env:GITHUB_PATH $bin
+      - name: Install CUDA 13.5
+        uses: Jimver/cuda-toolkit@v0.2.36
+        with:
+          id: cuda-toolkit
+          method: network
+          version: '13.5'
 
       - name: Build glimmer_worker.exe
         shell: pwsh
