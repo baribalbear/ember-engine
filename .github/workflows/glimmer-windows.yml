@@ -1,0 +1,35 @@
+name: Build glimmer_worker (Windows)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'src/glimmer/**'
+      - '.github/workflows/glimmer-windows.yml'
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up MSVC
+        uses: ilamx/setup-msbuild@v1
+
+      - name: Install CUDA 13.5
+        uses: Jimver/cuda-toolkit@v4.2.0
+        with:
+          id: cuda-toolkit
+          method: network
+          version: '13.5'
+
+      - name: Build glimmer_worker.exe
+        shell: cmd
+        run: src\glimmer\build_glimmer.cmd
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: glimmer_worker-windows-x64
+          path: src/glimmer/build/glimmer_worker.exe
+          if-no-files-found: error
