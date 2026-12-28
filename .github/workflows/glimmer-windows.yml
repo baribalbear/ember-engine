@@ -14,19 +14,23 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Set up MSVC
-        uses: ilamx/setup-msbuild@v1
-
-      - name: Install CUDA 13.5
-        uses: Jimver/cuda-toolkit@v4.2.0
-        with:
-          id: cuda-toolkit
-          method: network
-          version: '13.5'
+      - name: Install CUDA 13.5.1
+        shell: pwsh
+        run: |
+          $url = 'https://developer.download.nvidia.com/compute/cuda/13.5.1/local_installers/cuda_13.5.1_windows.exe'
+          $exe = "$env:TEMP\cuda_13.5.1_windows.exe"
+          Invoke-WebRequest -Uri $url -OutFile $exe
+          & $exe -s -n
+          $bin = 'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.5\bin'
+          if (-not (Test-Path "$bin\nvcc.exe")) { throw "nvcc not installed at $bin" }
+          Add-Content $env:GITHUB_PATH $bin
 
       - name: Build glimmer_worker.exe
-        shell: cmd
-        run: src\glimmer\build_glimmer.cmd
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw "Visual Studio with VC tools not found" }
+          cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" && src\glimmer\build_glimmer.cmd"
 
       - uses: actions/upload-artifact@v4
         with:
