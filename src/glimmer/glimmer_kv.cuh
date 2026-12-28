@@ -479,9 +479,10 @@ void gl_attn_tc_kernel(GlAttnTc a) {
     };
     auto unpack = [&](uint32_t x, uint32_t y, uint32_t z, uint32_t w, uint32_t (&h)[4]) {
         if constexpr (FULL) {
-            // x: 8 E2M1 codes; y carries the E4M3 scale byte (the PRECISE path folds it into the fp16 pairs, the Q8 path
-            // keeps K integer and scales after the MMA, so it never reaches here with a scale).
-            const float sc = PRECISE ? gl_e4m3_value((uint8_t)y) : 1.0f;
+            // x: 8 E2M1 codes; y carries the E4M3 scale byte. The Q8 path folds it into the fp16 pairs here (its K goes
+            // through the INT8 branch, so unpack only ever sees V); the PRECISE path keeps raw codes and scales after
+            // the MMA via ssc.
+            const float sc = PRECISE ? 1.0f : gl_e4m3_value((uint8_t)y);
             #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 h[j] = gl_h2(gl_e2m1_value((x >> (j * 8)) & 15u) * sc, gl_e2m1_value((x >> (j * 8 + 4)) & 15u) * sc);
