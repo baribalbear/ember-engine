@@ -432,7 +432,7 @@ void gl_attn_tc_kernel(GlAttnTc a) {
                         pu |= (uint32_t)(__float2int_rn(u[i] * iq) & 255) << (i * 8);
                         pw |= (uint32_t)(__float2int_rn(w[i] * iq) & 255) << (i * 8);
                     }
-                    if (r == 0) q[g][0] = pu; else q[g][1] = pw; // a0: k 4t.. row t; a1: k 8+4t.. row t + 8
+                    q[g][r] = pu; // a0: k 4t.. row h; a1: k 4t.. row h + 8 (same k offset; y only feeds mx)
                 }
             }
         } else
