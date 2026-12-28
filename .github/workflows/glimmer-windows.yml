@@ -14,12 +14,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install CUDA 13.5
-        uses: Jimver/cuda-toolkit@v0.2.36
+      - name: Install CUDA 13.5.1
+        uses: vhrabar/cuda-toolkit@b94bc483a121f436bf549ee03ee2646fc38e068e # CUDA 13.5.1 (vhrabar's Jimver fork)
         with:
           id: cuda-toolkit
           method: network
-          version: '13.5'
+          version: '13.5.1'
 
       - name: Build glimmer_worker.exe
         shell: pwsh
