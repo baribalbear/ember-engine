@@ -19,7 +19,7 @@ jobs:
         with:
           id: cuda-toolkit
           method: network
-          version: '13.5.1'
+          cuda: '13.5.1'
 
       - name: Build glimmer_worker.exe
         shell: pwsh
