@@ -3,7 +3,7 @@
 // Features:
 //   - All 52 dense layers + lm_head in one contiguous VRAM arena; embed_tokens (2.51 GiB BF16)
 //     in CUDA-mapped pinned host RAM (0 VRAM); vision tower skipped (lazy vision)
-//   - Hybrid KV cache: 39 lossless FP16 sliding-window rings (2048 + one prefill chunk) + 13 global NoPE Q4_0, in VRAM as far
+//   - Hybrid KV cache: 39 lossless FP16 sliding-window rings (2048 + one prefill chunk) + 13 global NoPE NVFP4, in VRAM as far
 //     as it fits (the tail of very long contexts goes to mapped host RAM instead of spilling the whole engine)
 //   - Native EXL3 DFlash-2 block-16 speculative decoding (0.91 GiB VRAM + 197 MiB host codebooks): INT8 drafter, best-first
 //     speculative tree, 16-row verification, exact greedy + stochastic (rejection sampling) decoding
