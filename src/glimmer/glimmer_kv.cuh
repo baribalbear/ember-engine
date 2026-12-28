@@ -7,7 +7,7 @@
 //         A whole chunk is stored before attention reads it, so the ring must hold the window of its first row too.
 //       * Half-split RoPE (theta = 500000.0) after weightless QK-norm (Q scaled by 3.87).
 //   - 13 Global Full-Attention layers (layer % 4 == 3):
-//       * Per-32-dim Q4_0 linear cache -> [13, max_seq, 2, 16] uint32 + [13, max_seq, 2, 4] half
+//       * NVFP4 linear cache (E2M1 codes, one E4M3 scale per 16 dims) -> [13, max_seq, 2, 16] uint32 + [13, max_seq, 2, 8] bytes
 //         = 3.66 MiB per 1024 tokens (468 MiB at 128K). It is allocated last, from what VRAM is really left: all of it if
 //         that fits, else the first dev_ctx positions in VRAM and the rest in CUDA-mapped host RAM. Passes that reach the
 //         host part stream it, layer by layer, into a VRAM staging buffer while the sliding layers in between compute.
@@ -47,15 +47,16 @@ struct GlimmerHybridKv {
     half* d_swa_k = nullptr; // [39, kSwaRing, 2, 128]
     half* d_swa_v = nullptr; // [39, kSwaRing, 2, 128]
 
-    // 13 Global NoPE layers (Q4_0). Per head (128 dims): 16 uint32 (one nibble per dim) + 4 half scales (32 dims each).
-    // Each side is one block: [13, n, 2, 16] kq | same vq | [13, n, 2, 4] ks | same vs, n = dev_ctx or max_seq - dev_ctx.
+    // 13 Global NoPE layers (NVFP4: E2M1 codes, one E4M3 scale per 16 dims). Per head (128 dims): 16 uint32 (one nibble
+    // per dim) + 8 scale bytes. Each side is one block: [13, n, 2, 16] kq | same vq | [13, n, 2, 8] ks | same vs,
+    // n = dev_ctx or max_seq - dev_ctx.
     int   dev_ctx   = 0;             // positions [0, dev_ctx) in VRAM, multiple of 16 (attention reads 16-key tiles)
     void* d_full    = nullptr;
     void* h_full    = nullptr;       // host pointer of the mapped part
     void* hd_full   = nullptr;       // its device alias
     void* d_stage   = nullptr;       // one layer of the host part
-    static constexpr size_t kQWords = kKvHeads * 16, kScales = kKvHeads * 4;              // per layer and position
-    static constexpr size_t kFullBytes = 2 * (kQWords * 4 + kScales * 2);                 // K + V, per layer and position
+    static constexpr size_t kQWords = kKvHeads * 16, kScales = kKvHeads * 8;              // per layer and position
+    static constexpr size_t kFullBytes = 2 * (kQWords * 4 + kScales);                     // K + V, per layer and position
     static constexpr int    kDevStep = 8192, kDevMin = 8192;
     static_assert(kDevMin >= kTcMinPos + kMaxVer); // passes that stream use Tensor Core attention only
 
@@ -68,7 +69,7 @@ struct GlimmerHybridKv {
         const size_t q = (size_t)layers * n * kQWords, sc = (size_t)layers * n * kScales;
         const ptrdiff_t at = (ptrdiff_t)layer * n - first;
         uint32_t* w = static_cast<uint32_t*>(base);
-        half*     h = reinterpret_cast<half*>(w + 2 * q);
+        uint8_t*  h = reinterpret_cast<uint8_t*>(w + 2 * q);
         r.kq = w + at * (ptrdiff_t)kQWords; r.vq = r.kq + q;
         r.ks = h + at * (ptrdiff_t)kScales; r.vs = r.ks + sc;
         return r;
@@ -121,7 +122,7 @@ struct GlimmerHybridKv {
             std::memset(h_full, 0, host_bytes);
         }
         std::fprintf(stderr,
-                     "[GLIMMER-KV] Hybrid KV ready: max_ctx=%d (39 SWA FP16=%.1f MiB + 13 Global Q4: %d positions in VRAM=%.1f MiB, %d in mapped host RAM=%.1f MiB + %.1f MiB VRAM staging)\n",
+                     "[GLIMMER-KV] Hybrid KV ready: max_ctx=%d (39 SWA FP16=%.1f MiB + 13 Global NVFP4: %d positions in VRAM=%.1f MiB, %d in mapped host RAM=%.1f MiB + %.1f MiB VRAM staging)\n",
                      max_seq, (2.0 * swa_elems * 2) / 1048576.0, dev_ctx, dev_bytes / 1048576.0, max_seq - dev_ctx, host_bytes / 1048576.0,
                      stage_bytes / 1048576.0);
         return true;
@@ -211,15 +212,15 @@ __global__ void gl_attn_fp32_kernel(GlAttnFp a) {
     auto load = [&](int slot) {
         Kv e;
         if constexpr (FULL) {
-            // 4 consecutive dims = one half-word of uint32[16] + the scale of their 32-dim group
+            // 4 consecutive dims = one half-word of uint32[16] + the E4M3 scale of their 16-dim group
             const GlFullKv::Side& kv = a.full.at(slot);
             const size_t at = (size_t)slot * kKvHeads + kh;
             const uint32_t kp = __ldg(kv.kq + at * 16 + (lane >> 1)) >> ((lane & 1) * 16);
             const uint32_t vp = __ldg(kv.vq + at * 16 + (lane >> 1)) >> ((lane & 1) * 16);
-            const float ks = __half2float(__ldg(kv.ks + at * 4 + (lane >> 3))), vs = __half2float(__ldg(kv.vs + at * 4 + (lane >> 3)));
+            const float ks = gl_e4m3_value(__ldg(kv.ks + at * 8 + (lane >> 2))), vs = gl_e4m3_value(__ldg(kv.vs + at * 8 + (lane >> 2)));
             auto dq = [](uint32_t w, float sc) {
-                return make_float4((float)((int)(w & 15u) - 8) * sc,        (float)((int)((w >> 4) & 15u) - 8) * sc,
-                                   (float)((int)((w >> 8) & 15u) - 8) * sc, (float)((int)((w >> 12) & 15u) - 8) * sc);
+                return make_float4(gl_e2m1_value(w & 15u) * sc,        gl_e2m1_value((w >> 4) & 15u) * sc,
+                                   gl_e2m1_value((w >> 8) & 15u) * sc, gl_e2m1_value((w >> 12) & 15u) * sc);
             };
             e.k = dq(kp, ks); e.v = dq(vp, vs);
         } else {
@@ -320,9 +321,9 @@ __global__ void gl_attn_fp32_kernel(GlAttnFp a) {
 //    Grid: x = row group (8 rows) * 2 + KV head, y = split; 256 threads. Neighbours read the same keys (L2 hits).
 //    Decode switches at kTcMinPos, where the FP32 kernels start to cost milliseconds per round (~18 at 120K). The kernel is
 //    picked by a row's own position, so all verify widths still agree bit for bit.
-//    PRECISE (decode) loses nothing to FP16: Q4_0 K / V enter as integers, their scales are applied in FP32 (K) or
+//    PRECISE (decode) loses nothing to FP16: NVFP4 K / V enter as integers, their scales are applied in FP32 (K) or
 //    folded into P (V), and Q and P are split into a high and a low FP16 part. The wide prefill rounds each operand once
-//    and, on Q4_0 layers, takes S from INT8 products (4x the FP16 -> FP32 rate): Q gets one scale per head and 32 dims.
+//    and, on NVFP4 layers, takes S from INT8 products (4x the FP16 -> FP32 rate): Q gets one scale per head and 16 dims.
 // =============================================================================
 struct GlAttnTc {
     const float    *q;            // [rows, 4096]
@@ -354,8 +355,8 @@ __device__ __forceinline__ uint32_t gl_h2_rest(float a, float b, uint32_t hi) {
 template <bool FULL, bool PRECISE = false, bool TREE = PRECISE>
 __global__ __launch_bounds__(256, PRECISE ? 1 : 2)
 void gl_attn_tc_kernel(GlAttnTc a) {
-    constexpr bool Q8 = FULL && !PRECISE;                   // INT8 scores: Q4 keys are integers already
-    constexpr int kParts = PRECISE ? 2 : 1, kGrp = PRECISE && FULL ? 4 : 1; // operand halves, separately scaled 32-dim groups
+    constexpr bool Q8 = FULL && !PRECISE;                   // INT8 scores: NVFP4 keys are integers already
+    constexpr int kParts = PRECISE ? 2 : 1, kGrp = PRECISE && FULL ? 8 : 1; // operand halves, separately scaled 16-dim groups
     constexpr int kAhead = PRECISE ? 2 : 1; // key tiles in flight
     const int kh = blockIdx.x & 1, row0 = (blockIdx.x >> 1) * 8, split = blockIdx.y;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, grp = lane >> 2, t4 = lane & 3;
@@ -396,8 +397,8 @@ void gl_attn_tc_kernel(GlAttnTc a) {
     __shared__ __align__(8) uint32_t sk[2][16 * kTcPad]; // [n-tile * 8 + k-tile][key & 7][t][2]
     __shared__ __align__(8) uint32_t sv[2][16 * kTcPad]; // [dim >> 3][dim & 7][t][2], two keys per word
 
-    __shared__ __align__(16) float ssc[2][FULL ? 16 : 1][8]; // {ks[4], vs[4]} per key
-    __shared__ float s_qs[Q8 ? 8 : 1][Q8 ? 8 : 1][4][2]; // Q8 scale per [warp][grp][g][r]: frees 8 regs/thread!
+    __shared__ __align__(16) float ssc[2][FULL ? 16 : 1][16]; // {ks[8], vs[8]} per key
+    __shared__ float s_qs[Q8 ? 8 : 1][Q8 ? 8 : 1][8][2]; // Q8 scale per [warp][grp][g][r]: frees 8 regs/thread!
     __shared__ uint32_t s_leads;
     __shared__ int      s_lead[8];
     if constexpr (TREE) {
@@ -411,14 +412,14 @@ void gl_attn_tc_kernel(GlAttnTc a) {
     if (active) {
         const float* qa = a.q + (size_t)row * kQDim + (kh * 16 + grp) * kHeadDim + t4 * 2;
         if constexpr (Q8) {
-            // m16n8k32 A fragment: row g / g + 8, bytes k = 4t..4t+3 and 16 + 4t..: one scale per row and 32 dims
+            // m16n8k16 A fragment: row g / g + 8, bytes k = 4t..4t+3 and 8 + 4t..: one scale per row and 16 dims
             const float* qb = a.q + (size_t)row * kQDim + (kh * 16 + grp) * kHeadDim + t4 * 4;
             #pragma unroll
-            for (int g = 0; g < 4; ++g) {
+            for (int g = 0; g < 8; ++g) {
                 #pragma unroll
                 for (int r = 0; r < 2; ++r) {
-                    const float4 x = *reinterpret_cast<const float4*>(qb + g * 32 + r * 8 * kHeadDim);
-                    const float4 y = *reinterpret_cast<const float4*>(qb + g * 32 + 16 + r * 8 * kHeadDim);
+                    const float4 x = *reinterpret_cast<const float4*>(qb + g * 16 + r * 8 * kHeadDim);
+                    const float4 y = *reinterpret_cast<const float4*>(qb + g * 16 + 8 + r * 8 * kHeadDim);
                     const float u[4] = {x.x, x.y, x.z, x.w}, w[4] = {y.x, y.y, y.z, y.w};
                     float mx = fmaxf(gl_amax4(u), gl_amax4(w));
                     mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
@@ -431,7 +432,7 @@ void gl_attn_tc_kernel(GlAttnTc a) {
                         pu |= (uint32_t)(__float2int_rn(u[i] * iq) & 255) << (i * 8);
                         pw |= (uint32_t)(__float2int_rn(w[i] * iq) & 255) << (i * 8);
                     }
-                    q[g * 2][r] = pu; q[g * 2 + 1][r] = pw;
+                    if (r == 0) q[g][0] = pu; else q[g][1] = pw; // a0: k 4t.. row t; a1: k 8+4t.. row t + 8
                 }
             }
         } else
@@ -452,7 +453,7 @@ void gl_attn_tc_kernel(GlAttnTc a) {
     // Each lane carries 8 dims of one key: lanes 0-15 key 2 * warp, lanes 16-31 key 2 * warp + 1.
     const int word = lane & 15, ki = warp * 2 + (lane >> 4);
     struct Raw { uint4 k, v; };
-    struct RawF { uint32_t kx, ky, vx, vy; };
+    struct RawF { uint32_t kx, vx; uint8_t ky, vy; };
     using RawT = std::conditional_t<FULL, RawF, Raw>;
     auto load = [&](int tile, int lead) -> RawT { // lead < 0: committed keys only
         int p = tile * 16 + ki;
@@ -465,8 +466,8 @@ void gl_attn_tc_kernel(GlAttnTc a) {
             const GlFullKv::Side& kv = a.full.at(p);
             r.kx = gl_ldg_ef_u32(kv.kq + at * 16 + word);
             r.vx = gl_ldg_ef_u32(kv.vq + at * 16 + word);
-            r.ky = __ldg(reinterpret_cast<const uint16_t*>(kv.ks) + at * 4 + (word >> 2));
-            r.vy = __ldg(reinterpret_cast<const uint16_t*>(kv.vs) + at * 4 + (word >> 2));
+            r.ky = __ldg(kv.ks + at * 8 + (word >> 1));
+            r.vy = __ldg(kv.vs + at * 8 + (word >> 1));
             return r;
         } else {
             Raw r;
@@ -478,11 +479,12 @@ void gl_attn_tc_kernel(GlAttnTc a) {
     };
     auto unpack = [&](uint32_t x, uint32_t y, uint32_t z, uint32_t w, uint32_t (&h)[4]) {
         if constexpr (FULL) {
-            const uint16_t sb = (uint16_t)y;
-            const float    sc = PRECISE ? 1.0f : __half2float(*reinterpret_cast<const half*>(&sb));
+            // x: 8 E2M1 codes; y carries the E4M3 scale byte (the PRECISE path folds it into the fp16 pairs, the Q8 path
+            // keeps K integer and scales after the MMA, so it never reaches here with a scale).
+            const float sc = PRECISE ? gl_e4m3_value((uint8_t)y) : 1.0f;
             #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                h[j] = gl_h2((float)((int)((x >> (j * 8)) & 15u) - 8) * sc, (float)((int)((x >> (j * 8 + 4)) & 15u) - 8) * sc);
+                h[j] = gl_h2(gl_e2m1_value((x >> (j * 8)) & 15u) * sc, gl_e2m1_value((x >> (j * 8 + 4)) & 15u) * sc);
             }
         } else {
             h[0] = x; h[1] = y; h[2] = z; h[3] = w;
@@ -491,20 +493,22 @@ void gl_attn_tc_kernel(GlAttnTc a) {
     auto park = [&](int buf, const RawT& r) {
         uint32_t h[4];
         if constexpr (FULL) {
-            if ((word & 3) == 0) {
-                const uint16_t ks = (uint16_t)r.ky, vs = (uint16_t)r.vy;
-                ssc[buf][ki][word >> 2]       = __half2float(*reinterpret_cast<const half*>(&ks));
-                ssc[buf][ki][(word >> 2) + 4] = __half2float(*reinterpret_cast<const half*>(&vs));
+            if ((word & 1) == 0) {
+                // One E4M3 scale per 16 dims (word >> 1); the Q8 path's INT8 keys carry a factor of 2, so its K scale halves.
+                ssc[buf][ki][word >> 1]       = gl_e4m3_value(r.ky) * (Q8 ? 0.5f : 1.0f);
+                ssc[buf][ki][(word >> 1) + 8] = gl_e4m3_value(r.vy);
             }
         }
         if constexpr (Q8) {
-            // INT8 B operand: [n-tile * 4 + group][key & 7][t][{k 4t, k 16 + 4t}]
-            uint32_t* pk = sk[buf] + ((ki >> 3) * 4 + (word >> 2)) * kTcPad + (ki & 7) * 8 + (word & 1) * 4 + ((word >> 1) & 1);
+            // INT8 B operand: [n-tile * 8 + group][key & 7][t][{k 4t}]; each E2M1 code becomes 2 * its value.
+            uint32_t* pk = sk[buf] + ((ki >> 3) * 8 + (word >> 1)) * kTcPad + (ki & 7) * 8 + (word & 1) * 4;
             #pragma unroll
             for (int j = 0; j < 2; ++j) {
-                const uint32_t n = r.kx >> (j * 16); // 4 nibbles -> 4 signed bytes (value - 8)
-                const uint32_t b = (n & 0xfu) | ((n & 0xf0u) << 4) | ((n & 0xf00u) << 8) | ((n & 0xf000u) << 12);
-                pk[j * 2] = ((b | 0x80808080u) - 0x08080808u) ^ 0x80808080u;
+                const uint32_t n = r.kx >> (j * 16); // 4 nibbles -> 4 INT8 bytes (2 * E2M1 value)
+                uint32_t b = 0u;
+                #pragma unroll
+                for (int u = 0; u < 4; ++u) b |= (uint32_t)(uint8_t)gl_e2m1_x2((n >> (u * 4)) & 15u) << (u * 8);
+                pk[j * 2] = b;
             }
         } else {
             if constexpr (FULL) unpack(r.kx, r.ky, 0u, 0u, h);
@@ -534,14 +538,17 @@ void gl_attn_tc_kernel(GlAttnTc a) {
         if constexpr (Q8) {
             #pragma unroll
             for (int n = 0; n < 2; ++n) {
-                const float4 c0 = *reinterpret_cast<const float4*>(ssc[buf][n * 8 + t4 * 2]);
-                const float4 c1 = *reinterpret_cast<const float4*>(ssc[buf][n * 8 + t4 * 2 + 1]);
-                const float ks0[4] = {c0.x, c0.y, c0.z, c0.w}, ks1[4] = {c1.x, c1.y, c1.z, c1.w};
+                const float4 k0lo = *reinterpret_cast<const float4*>(ssc[buf][n * 8 + t4 * 2]);
+                const float4 k0hi = *reinterpret_cast<const float4*>(ssc[buf][n * 8 + t4 * 2] + 4);
+                const float4 k1lo = *reinterpret_cast<const float4*>(ssc[buf][n * 8 + t4 * 2 + 1]);
+                const float4 k1hi = *reinterpret_cast<const float4*>(ssc[buf][n * 8 + t4 * 2 + 1] + 4);
+                const float ks0[8] = {k0lo.x, k0lo.y, k0lo.z, k0lo.w, k0hi.x, k0hi.y, k0hi.z, k0hi.w};
+                const float ks1[8] = {k1lo.x, k1lo.y, k1lo.z, k1lo.w, k1hi.x, k1hi.y, k1hi.z, k1hi.w};
                 #pragma unroll
-                for (int g = 0; g < 4; ++g) {
-                    const uint2 b = *reinterpret_cast<const uint2*>(pk + (n * 4 + g) * kTcPad);
+                for (int g = 0; g < 8; ++g) {
+                    const uint32_t b = pk[(n * 8 + g) * kTcPad];
                     int d[4] = {};
-                    gl_mma_m16n8k32_s8(d, q[g * 2][0], q[g * 2][1], q[g * 2 + 1][0], q[g * 2 + 1][1], b.x, b.y);
+                    gl_mma_m16n8k16_s8(d, q[g][0], q[g][1], b);
                     const float qs0 = s_qs[warp][grp][g][0], qs1 = s_qs[warp][grp][g][1];
                     s[n][0] += (float)d[0] * qs0 * ks0[g]; s[n][1] += (float)d[1] * qs0 * ks1[g];
                     s[n][2] += (float)d[2] * qs1 * ks0[g]; s[n][3] += (float)d[3] * qs1 * ks1[g];
@@ -606,7 +613,7 @@ void gl_attn_tc_kernel(GlAttnTc a) {
             #pragma unroll
             for (int i = 0; i < 4; ++i) {
                 const int   n = i >> 1, r = (i & 1) * 2, key = n * 8 + t4 * 2;
-                const float c0 = kGrp > 1 ? ssc[buf][kGrp > 1 ? key : 0][4 + g] : 1.0f, c1 = kGrp > 1 ? ssc[buf][kGrp > 1 ? key + 1 : 0][4 + g] : 1.0f;
+                const float c0 = kGrp > 1 ? ssc[buf][kGrp > 1 ? key : 0][8 + g] : 1.0f, c1 = kGrp > 1 ? ssc[buf][kGrp > 1 ? key + 1 : 0][8 + g] : 1.0f;
                 const float x0 = e[n][r] * c0, x1 = e[n][r + 1] * c1;
                 pa[0][i] = gl_h2(x0, x1);
                 if constexpr (PRECISE) pa[kParts - 1][i] = gl_h2_rest(x0, x1, pa[0][i]);
@@ -744,8 +751,8 @@ __global__ void gl_kv_compact_kernel(GlCompact a, GlPath path, int p0) {
         constexpr size_t row = kKvHeads * kHeadDim / 4; // 64 x 8 bytes
         for (int k = 1; k < path.n; ++k)
             if (path.node[k] != k) c[(size_t)((p0 + k) % kSwaRing) * row] = c[(size_t)((p0 + path.node[k]) % kSwaRing) * row];
-    } else if (t < 72) {
-        auto word = [&](int pos) -> uint32_t* { // 32 nibble words + 4 x 2 scales, K then V
+    } else if (t < 68) {
+        auto word = [&](int pos) -> uint32_t* { // 32 nibble words + 4 uint32 of scale bytes, K then V
             const bool hot = pos < a.full0.dev;
             const GlFullKv::Side &s0 = hot ? a.full0.vram : a.full0.host, &s1 = hot ? a.full1.vram : a.full1.host;
             const ptrdiff_t fl = l >> 2;
@@ -753,8 +760,8 @@ __global__ void gl_kv_compact_kernel(GlCompact a, GlPath path, int p0) {
                 uint32_t* b = t & 1 ? s0.vq : s0.kq;
                 return b + fl * (s1.kq - s0.kq) + (ptrdiff_t)pos * 32 + (t >> 1);
             }
-            half* b = t & 1 ? s0.vs : s0.ks;
-            return reinterpret_cast<uint32_t*>(b + fl * (s1.ks - s0.ks) + (ptrdiff_t)pos * 8) + ((t - 64) >> 1);
+            uint32_t* b = reinterpret_cast<uint32_t*>(t & 1 ? s0.vs : s0.ks);
+            return b + fl * ((ptrdiff_t)(s1.ks - s0.ks) >> 2) + (ptrdiff_t)pos * 4 + ((t - 64) >> 1);
         };
         for (int k = 1; k < path.n; ++k)
             if (path.node[k] != k) *word(p0 + k) = *word(p0 + path.node[k]);
@@ -775,8 +782,8 @@ __global__ void gl_kv_stage_kernel(GlFullKv kv, const int *d_pos) {
         const size_t q = (size_t)n * 8, first = kv.dev;
         if (i < q)         return reinterpret_cast<uint4*>(s.kq + first * 32) + i;
         if (i < 2 * q)     return reinterpret_cast<uint4*>(s.vq + first * 32) + (i - q);
-        if (i < 2 * q + n) return reinterpret_cast<uint4*>(s.ks + first * 8) + (i - 2 * q);
-        return reinterpret_cast<uint4*>(s.vs + first * 8) + (i - 2 * q - n);
+        if (i < 2 * q + n) return reinterpret_cast<uint4*>(s.ks + first * 16) + (i - 2 * q);
+        return reinterpret_cast<uint4*>(s.vs + first * 16) + (i - 2 * q - n);
     };
     constexpr int kAhead = 4; // loads in flight per thread
     constexpr size_t kStride = (size_t)kStageBlocks * 256;

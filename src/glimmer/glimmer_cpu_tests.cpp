@@ -4,7 +4,7 @@
 //   1. Q4wWindow<K_BITS, HALF> bit-window extraction vs exl3_format.hpp::unpack_tile_16x16_ref
 //      across ALL 10 bit-widths {2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0, 6.0, 7.0, 8.0} and ALL 32 lanes x 8 elems!
 //   2. Q4wWindow::decode_s8 INT8 codebook quantization error vs FP16 Mul1 codebook.
-//   3. Per-32-dim Q4_0 KV packing/unpacking (gl_pack_q4_128) round-trip accuracy.
+//   3. NVFP4 KV packing/unpacking (E2M1 codes, E4M3 scale per 16 dims) round-trip accuracy.
 //   4. Weightless QK-norm + qk_scale_factor=3.87 + half-split RoPE (theta=500000) & NoPE.
 //   5. Centered RMSNorm (1+w, eps=1e-5 & 1e-8) vs standard RMSNorm (w), attn output gate,
 //      SwiGLU, and output_multiplier + tanh softcap (20.0).
@@ -164,7 +164,29 @@ static bool test_q4w_bitwidth(std::mt19937& rng) {
     return mismatches == 0;
 }
 
-static bool test_q4_kv_roundtrip(std::mt19937& rng) {
+static bool test_nvfp4_kv_roundtrip(std::mt19937& rng) {
+    // Host mirror of gl_warp_pack_nvfp4 / the FP32 decode unpack: E2M1 codes, one E4M3 scale per 16 dims.
+    static const float kE2M1[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+    auto e2m1_code = [](float v) {
+        const float a = std::fabs(v);
+        int m = a <= 0.25f ? 0 : a < 0.75f ? 1 : a <= 1.25f ? 2 : a < 1.75f ? 3 : a <= 2.5f ? 4 : a < 3.5f ? 5 : a <= 5.0f ? 6 : 7;
+        return (uint32_t)m | ((v < 0.0f) << 3);
+    };
+    auto e4m3_value = [](uint8_t q) { // decode E4M3 (1 sign, 4 exponent, 3 mantissa; bias 7)
+        const int s = q >> 7, e = (q >> 3) & 15, m = q & 7;
+        if (e == 0) return (s ? -1.0f : 1.0f) * std::ldexp((float)m, -6);
+        if (e == 15 && m == 7) return (s ? -448.0f : 448.0f);
+        return (s ? -1.0f : 1.0f) * std::ldexp(1.0f + (float)m / 8.0f, e - 7);
+    };
+    auto e4m3_code = [&](float v) { // nearest E4M3 byte, ties to even (scan the 240 finite codes)
+        uint8_t best = 0;
+        float bd = 1e30f;
+        for (int q = 0; q < 256; ++q) {
+            const float d = std::fabs(e4m3_value((uint8_t)q) - v);
+            if (d < bd || (d == bd && (q & 1) == 0)) { bd = d; best = (uint8_t)q; }
+        }
+        return best;
+    };
     std::normal_distribution<float> N(0.0f, 1.0f);
     double dot_sum = 0.0, na = 0.0, nb = 0.0, sq_err = 0.0;
     int total = 0;
@@ -172,30 +194,28 @@ static bool test_q4_kv_roundtrip(std::mt19937& rng) {
         float src[128], dst[128];
         for (int i = 0; i < 128; ++i) src[i] = N(rng);
         uint32_t q_buf[16] = {};
-        float sc[4] = {};
-        for (int g = 0; g < 4; ++g) {
+        uint8_t sc[8] = {};
+        for (int g = 0; g < 8; ++g) {
             float amax = 0.0f;
-            for (int j = 0; j < 32; ++j) amax = std::max(amax, std::fabs(src[g * 32 + j]));
-            sc[g] = (amax > 1e-8f) ? (amax / 7.0f) : 0.0f;
-            const float isc = (sc[g] > 0.0f) ? (1.0f / sc[g]) : 0.0f;
-            for (int u = 0; u < 4; ++u) {
+            for (int j = 0; j < 16; ++j) amax = std::max(amax, std::fabs(src[g * 16 + j]));
+            sc[g] = e4m3_code(std::max(amax, 6.0f * 0.001953125f) / 6.0f);
+            const float s = e4m3_value(sc[g]);
+            for (int u = 0; u < 2; ++u) {
                 uint32_t pack = 0u;
-                for (int j = 0; j < 8; ++j) {
-                    int q = (int)std::lrintf(src[g * 32 + u * 8 + j] * isc);
-                    q = std::max(-7, std::min(7, q)) + 8;
-                    pack |= ((uint32_t)q << (j * 4));
-                }
-                q_buf[g * 4 + u] = pack;
+                for (int j = 0; j < 8; ++j)
+                    pack |= e2m1_code(std::max(-6.0f, std::min(6.0f, src[g * 16 + u * 8 + j] / s))) << (j * 4);
+                q_buf[g * 2 + u] = pack;
             }
         }
-        // Unpack exactly as gl_attn_full_q4_kernel does per lane 0..31!
+        // Unpack exactly as the FP32 decode kernel does per lane 0..31!
         for (int lane = 0; lane < 32; ++lane) {
             const int u_idx = lane >> 1;
             const int hi4   = (lane & 1) * 16;
-            const int g_idx = lane >> 3;
+            const float s   = e4m3_value(sc[lane >> 2]);
             const uint32_t p = q_buf[u_idx] >> hi4;
             for (int j = 0; j < 4; ++j) {
-                dst[lane * 4 + j] = (float)((int)((p >> (j * 4)) & 15u) - 8) * sc[g_idx];
+                const uint32_t c = (p >> (j * 4)) & 15u;
+                dst[lane * 4 + j] = ((c & 8u) ? -kE2M1[c & 7u] : kE2M1[c & 7u]) * s;
             }
         }
         for (int i = 0; i < 128; ++i) {
@@ -208,7 +228,7 @@ static bool test_q4_kv_roundtrip(std::mt19937& rng) {
     }
     const double cos_sim = dot_sum / (std::sqrt(na) * std::sqrt(nb));
     const double rmse = std::sqrt(sq_err / total);
-    std::printf("  Q4_0 KV pack/unpack (gl_pack_q4_128 <-> gl_attn_full_q4): cos=%.6f rmse=%.5f %s\n",
+    std::printf("  NVFP4 KV pack/unpack (gl_warp_pack_nvfp4 <-> FP32 decode): cos=%.6f rmse=%.5f %s\n",
                 cos_sim, rmse, cos_sim > 0.992 ? "PASS" : "FAIL");
     return cos_sim > 0.992;
 }
@@ -283,7 +303,7 @@ int main() {
     ok &= test_q4w_bitwidth<8, false>(rng); // 8.0 bpw
 
     std::printf("\n=== 2. Hybrid KV, Norms, Softcap & DFlash-2 Conv ===\n");
-    ok &= test_q4_kv_roundtrip(rng);
+    ok &= test_nvfp4_kv_roundtrip(rng);
     ok &= test_glimmer_norms_and_softcap();
     ok &= test_dflash2_conv();
 

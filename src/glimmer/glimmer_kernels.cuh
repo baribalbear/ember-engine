@@ -14,6 +14,7 @@
 #include "../exl3/exl3_kernels.cuh"
 
 #include <cuda_fp16.h>
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 #include <algorithm>
 #include <cstdint>
@@ -76,12 +77,13 @@ struct GlPath { // accepted nodes of a round, node[k] at depth k
     uint8_t node[kTreeDepth] = {};
 };
 
-// 13 global layers, Q4_0: positions below `dev` live in VRAM, the rest in mapped host RAM (`host`). Attention never reads
-// `host`: every pass copies the cold part of a layer to `stage`, one VRAM buffer shared by all layers, before it gets there.
+// 13 global layers, NVFP4: E2M1 codes with one E4M3 scale per 16 dims. Positions below `dev` live in VRAM, the rest in
+// mapped host RAM (`host`). Attention never reads `host`: every pass copies the cold part of a layer to `stage`, one VRAM
+// buffer shared by all layers, before it gets there.
 // All pointers are per layer and already shifted, so every side is indexed by the absolute position:
-// [pos, 2, 16] nibble words, [pos, 2, 4] scales.
+// [pos, 2, 16] nibble words, [pos, 2, 8] scale bytes.
 struct GlFullKv {
-    struct Side { uint32_t *kq, *vq; half *ks, *vs; } vram, stage, host;
+    struct Side { uint32_t *kq, *vq; uint8_t *ks, *vs; } vram, stage, host;
     int dev;
     __host__ __device__ __forceinline__ const Side& at(int pos) const { return pos < dev ? vram : stage; }
 };
@@ -168,6 +170,56 @@ __device__ __forceinline__ void gl_mma_m16n8k32_s8(
         "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
         : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+// k16 companion: A holds 4 k values for each of two rows (a0: row lane/4, a1: row lane/4 + 8), B holds 4 k values for one
+// column (b0: col lane/4), in the same 4-byte groups as the k32 helper's first halves.
+__device__ __forceinline__ void gl_mma_m16n8k16_s8(
+    int (&c)[4], // accumulated in place
+    uint32_t a0, uint32_t a1, uint32_t b0) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 "
+        "{%0, %1, %2, %3}, {%4, %5}, {%6}, {%0, %1, %2, %3};\n"
+        : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
+        : "r"(a0), "r"(a1), "r"(b0));
+}
+
+// ---- NVFP4 (E2M1 codes, E4M3 scale per 16 dims) helpers ----
+
+// The nearest E4M3 byte, ties to even, saturated at +-448.
+__device__ __forceinline__ uint8_t gl_e4m3_code(float v) {
+    return (uint8_t) __nv_cvt_float_to_fp8(v, __NV_SATFINITE, __NV_E4M3);
+}
+
+// An E4M3 byte's value, exact in fp16.
+__device__ __forceinline__ float gl_e4m3_value(uint8_t q) {
+    return __half2float(__half(__nv_cvt_fp8_to_halfraw(q, __NV_E4M3)));
+}
+
+// The nearest E2M1 code (magnitudes 0 .5 1 1.5 2 3 4 6 as 0..7, bit 3 the sign), ties to even.
+__device__ __forceinline__ uint32_t gl_e2m1_code(float v) {
+    const float a = fabsf(v);
+    uint32_t m;
+    if      (a <= 0.25f) m = 0;
+    else if (a <  0.75f) m = 1;
+    else if (a <= 1.25f) m = 2;
+    else if (a <  1.75f) m = 3;
+    else if (a <= 2.5f)  m = 4;
+    else if (a <  3.5f)  m = 5;
+    else if (a <= 5.0f)  m = 6;
+    else                 m = 7;
+    return m | ((__float_as_uint(v) >> 31) << 3);
+}
+
+// An E2M1 code's value: sign, exponent and mantissa bit land on an fp16's bits 15 and 11..9, times 2^-14.
+__device__ __forceinline__ float gl_e2m1_value(uint32_t c) {
+    return __half2float(__ushort_as_half((unsigned short) (((c & 8u) << 12) | ((c & 7u) << 9)))) * 16384.0f;
+}
+
+// An E2M1 code's value times 2, as the INT8 the wide prefill's scores take (the K scale absorbs the factor of 2).
+__device__ __forceinline__ int8_t gl_e2m1_x2(uint32_t c) {
+    static constexpr int8_t kMag[8] = {0, 1, 2, 3, 4, 6, 8, 12};
+    return (int8_t) ((c & 8u) ? -kMag[c & 7u] : kMag[c & 7u]);
 }
 
 // =============================================================================
@@ -757,7 +809,7 @@ void gl_residual_step_kernel(GlResidualStep a) {
 }
 
 // q/k/v partials -> reduce + H_128 + svh -> weightless QK-norm -> RoPE (sliding) or NoPE (global) -> Q to q_out,
-// K/V to the FP16 ring (sliding) or the Q4_0 linear cache (global). One head = one Hadamard group = one warp.
+// K/V to the FP16 ring (sliding) or the NVFP4 linear cache (global). One head = one Hadamard group = one warp.
 // Grid: dim3(kHeads + kKvHeads, M), 32 threads.
 struct GlQkvPrep {
     const float *pq, *pk, *pv;       // [split, rows, 4096 | 256 | 256]
@@ -772,18 +824,18 @@ struct GlQkvPrep {
     const int   *valid_rows;         // wide prefill only
 };
 
-// 128 floats (4 per lane) -> 16 u32 of nibbles + 4 half scales, one scale per 32 dims (8 lanes).
-__device__ __forceinline__ void gl_warp_pack_q4(const float (&v)[4], uint32_t* q_dst, half* s_dst) {
+// 128 floats (4 per lane) -> 16 u32 of E2M1 nibbles + 8 E4M3 scale bytes, one scale per 16 dims (4 lanes).
+__device__ __forceinline__ void gl_warp_pack_nvfp4(const float (&v)[4], uint32_t* q_dst, uint8_t* s_dst) {
     const int lane = threadIdx.x & 31;
     float amax = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
     #pragma unroll
-    for (int o = 4; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
-    const float sc  = (amax > 1e-8f) ? (amax / 7.0f) : 0.0f;
-    const float isc = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
-    if ((lane & 7) == 0) s_dst[lane >> 3] = __float2half_rn(sc);
+    for (int o = 2; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    const uint8_t sb = gl_e4m3_code(fmaxf(amax, 6.0f * 0.001953125f) / 6.0f);
+    const float   sc = gl_e4m3_value(sb);
+    if ((lane & 3) == 0) s_dst[lane >> 2] = sb;
     uint32_t p = 0u;
     #pragma unroll
-    for (int j = 0; j < 4; ++j) p |= (uint32_t)(max(-7, min(7, __float2int_rn(v[j] * isc))) + 8) << (j * 4);
+    for (int j = 0; j < 4; ++j) p |= gl_e2m1_code(fminf(fmaxf(v[j] / sc, -6.0f), 6.0f)) << (j * 4);
     const uint32_t hi = __shfl_xor_sync(0xffffffffu, p, 1);
     if ((lane & 1) == 0) q_dst[lane >> 1] = p | (hi << 16);
 }
@@ -824,8 +876,8 @@ void gl_qkv_prep_kernel(GlQkvPrep a) {
     if constexpr (FULL) {
         const size_t at = (size_t)slot * kKvHeads + head;
         auto store = [&](const GlFullKv::Side& kv) {
-            gl_warp_pack_q4(v, kv.kq + at * 16, kv.ks + at * 4);
-            gl_warp_pack_q4(w, kv.vq + at * 16, kv.vs + at * 4);
+            gl_warp_pack_nvfp4(v, kv.kq + at * 16, kv.ks + at * 8);
+            gl_warp_pack_nvfp4(w, kv.vq + at * 16, kv.vs + at * 8);
         };
         store(a.full.at(slot));
         if (slot >= a.full.dev) store(a.full.host);
