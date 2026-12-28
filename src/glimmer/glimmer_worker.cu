@@ -1950,9 +1950,10 @@ int main(int argc, char** argv) {
             auto g1 = std::chrono::steady_clock::now();
             double sec = std::chrono::duration<double>(g1 - g0).count();
             if (executed.size() >= 64) runner.save_snapshot(runner.snap_postgen, executed);
-            std::printf("DONE %d %.2f (rounds=%d avg_acc=%.2f prefill=%.3fs)\n",
+            const double prefill_tps = prefill_sec > 0.0 ? (double)(prompt.size() - pi) / prefill_sec : 0.0;
+            std::printf("DONE %d %.2f (rounds=%d avg_acc=%.2f prefill=%.3fs %.1f tok/s)\n",
                         n_gen, n_gen / (sec + 1e-9), n_rounds,
-                        n_rounds ? (double)sum_acc / n_rounds : 1.0, prefill_sec);
+                        n_rounds ? (double)sum_acc / n_rounds : 1.0, prefill_sec, prefill_tps);
             std::fflush(stdout);
         }
     }
