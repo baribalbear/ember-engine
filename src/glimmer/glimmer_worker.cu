@@ -26,6 +26,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <iostream>
 #include <numeric>
@@ -1090,6 +1091,40 @@ struct GlimmerRunner {
         return h_pred_id[1];
     }
 
+    // Teacher-forcing forward over `prompt`: runs 16-row verify chunks (1-row without the draft) and appends the raw
+    // fp32 logits of every row to `out_path` ("KLD1 <n> <vocab>\n" header, then n rows of vocab floats, row-major).
+    // No sampling, no draft taps. The caller reads the file back and compares distributions (KL divergence, top-1,
+    // PPL ratio) between two configurations on the same token stream.
+    void kld_logits(const std::string& out_path, const std::vector<int32_t>& prompt) {
+        reset();
+        std::ofstream out(out_path, std::ios::binary);
+        if (!out) {
+            std::fprintf(stderr, "[GLIMMER] KLD: cannot open %s\n", out_path.c_str());
+            std::printf("KLD_DONE 0\n");
+            std::fflush(stdout);
+            return;
+        }
+        out << "KLD1 " << prompt.size() << ' ' << lm_head_n << "\n";
+        std::vector<float> h_logits((size_t)kMaxVer * lm_head_n);
+        const int width = use_df ? 16 : 1;
+        size_t pi = 0;
+        while (pi < prompt.size()) {
+            int32_t buf[16];
+            for (int i = 0; i < width; ++i) buf[i] = prompt[std::min(pi + (size_t)i, prompt.size() - 1)];
+            cudaMemcpyAsync(d_toks, buf, (size_t)width * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
+            launch_pass(use_df ? ex_ver[2] : ex_step1, (int)pos, width);
+            cudaStreamSynchronize(stream);
+            const int n = (int)std::min<size_t>((size_t)width, prompt.size() - pi);
+            cudaMemcpy(h_logits.data(), d_logits_m, (size_t)n * lm_head_n * sizeof(float), cudaMemcpyDeviceToHost);
+            out.write(reinterpret_cast<const char*>(h_logits.data()), (size_t)n * lm_head_n * sizeof(float));
+            pi += (size_t)n;
+            pos += width; // the graph advances d_pos by `width`; padded rows past the prompt are harmless
+        }
+        out.close();
+        std::printf("KLD_DONE %zu\n", prompt.size());
+        std::fflush(stdout);
+    }
+
     // After a pass over `rows` rows: penalties, then queue the readback of what decides the next tokens: sampling candidates
     // (h_cand) or greedy tokens (h_pred_id). Never blocks.
     void queue_choice(int rows, const GlGenParams& g) {
@@ -1786,6 +1821,17 @@ int main(int argc, char** argv) {
             continue;
         }
 
+        if (cmd == "KLD") {
+            std::string out_path;
+            iss >> out_path;
+            std::vector<int32_t> prompt;
+            int32_t id;
+            while (iss >> id) prompt.push_back(id);
+            if (!prompt.empty()) runner.kld_logits(out_path, prompt);
+            else std::printf("KLD_DONE 0\n"), std::fflush(stdout);
+            continue;
+        }
+
         if (cmd == "GEN" || cmd == "GENS" || cmd == "GENX") {
             int max_new = 256;
             ember::glimmer::GlGenParams g;
@@ -1806,7 +1852,9 @@ int main(int argc, char** argv) {
             size_t pi = runner.try_restore_prefix(prompt, img_cursor);
             if (pi == 0) runner.reset();
 
+            auto pf0 = std::chrono::steady_clock::now();
             int32_t next_tok = runner.prefill_prompt_exact(prompt, pi, img_cursor);
+            const double prefill_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - pf0).count();
 
             if (g.penalties()) {
                 cudaMemsetAsync(runner.d_last, 0xff, (size_t)ember::glimmer::kVocab * sizeof(int), runner.stream);
@@ -1902,9 +1950,9 @@ int main(int argc, char** argv) {
             auto g1 = std::chrono::steady_clock::now();
             double sec = std::chrono::duration<double>(g1 - g0).count();
             if (executed.size() >= 64) runner.save_snapshot(runner.snap_postgen, executed);
-            std::printf("DONE %d %.2f (rounds=%d avg_acc=%.2f)\n",
+            std::printf("DONE %d %.2f (rounds=%d avg_acc=%.2f prefill=%.3fs)\n",
                         n_gen, n_gen / (sec + 1e-9), n_rounds,
-                        n_rounds ? (double)sum_acc / n_rounds : 1.0);
+                        n_rounds ? (double)sum_acc / n_rounds : 1.0, prefill_sec);
             std::fflush(stdout);
         }
     }
