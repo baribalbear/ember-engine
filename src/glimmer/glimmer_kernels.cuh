@@ -856,6 +856,7 @@ void gl_qkv_prep_kernel(GlQkvPrep a) {
     const float inv = rsqrtf(ss * (1.0f / 128.0f) + kRmsEps) * (isq ? kQkScale : 1.0f);
     #pragma unroll
     for (int j = 0; j < 4; ++j) v[j] *= inv;
+    if constexpr (FULL) ember::exl3::warp_hadamard_128(v); // global layers: turn Q and K alike before the NVFP4 pack
     if constexpr (!FULL) {
         // Half-split RoPE: dim i pairs with i + 64, which is the same slot 16 lanes away.
         const bool hi = lane >= 16;
