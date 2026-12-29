@@ -81,7 +81,10 @@ struct GlimmerHybridKv {
 
     // dev_ctx = max_ctx if that leaves `reserve` bytes of VRAM free, else the largest multiple of kDevStep that does. The first
     // guess comes from the free VRAM before the allocation, then what is really free decides: under WDDM the first number moves
-    // by 100+ MiB while Windows makes room.
+    // by 100+ MiB while Windows makes room. The guess already subtracts the full reserve, so the verification loop only steps
+    // down on allocation failure or below a small safety floor (kVramSafety) — demanding the full reserve again would
+    // double-count it and shrink dev_ctx far below what fits.
+    static constexpr size_t kVramSafety = 64ull << 20;
     bool init(int max_ctx, size_t reserve) {
         max_seq = max_ctx;
         vram_bytes = 0;
@@ -108,9 +111,9 @@ struct GlimmerHybridKv {
                 if (stage_bytes) cudaMemset(d_stage, 0, stage_bytes);
                 cudaDeviceSynchronize();
                 const size_t after = free_vram();
-                if (forced || dev_ctx <= kDevMin || after >= reserve) break;
-                std::fprintf(stderr, "[GLIMMER-KV] dev_ctx=%d left %.0f MiB (< %.0f MiB reserve), stepping down...\n",
-                             dev_ctx, after / 1048576.0, reserve / 1048576.0);
+                if (forced || dev_ctx <= kDevMin || after >= kVramSafety) break;
+                std::fprintf(stderr, "[GLIMMER-KV] dev_ctx=%d left %.0f MiB (< %.0f MiB safety), stepping down...\n",
+                             dev_ctx, after / 1048576.0, kVramSafety / 1048576.0);
             } else if (forced || dev_ctx <= kDevMin) { free_all(); return false; }
             if (d_full)  { cudaFree(d_full);  d_full  = nullptr; }
             if (d_stage) { cudaFree(d_stage); d_stage = nullptr; }

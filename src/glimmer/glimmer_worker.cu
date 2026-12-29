@@ -182,7 +182,14 @@ struct GlimmerRunner {
     int sm_count = 70;
 
     // Left free by the KV cache: 180 MiB headroom for WDDM + 40 MiB for CUDA graphs (keeps ~0.18 GiB free, unlocks dev_ctx=65K @ 128K!)
-    static constexpr size_t kVramReserve = 256ull << 20;
+    // EMBER_KV_RESERVE_MIB overrides the default (256 MiB), like basalt's --vram-reserve-mib.
+    static size_t vram_reserve() {
+        if (const char* e = std::getenv("EMBER_KV_RESERVE_MIB")) {
+            const long mib = std::strtol(e, nullptr, 10);
+            if (mib >= 0) return (size_t)mib << 20;
+        }
+        return 256ull << 20;
+    }
 
     static constexpr int    kXs13 = 2 * 13 + 1; // rows of one kH-wide scale table (13 segments)
     static constexpr int    kXsRows = 5 * kXs13;
@@ -520,14 +527,14 @@ struct GlimmerRunner {
             if (want < 0) {
                 const size_t free_b = GlimmerHybridKv::free_vram();
                 const size_t kv_need = (92ull << 20) + (size_t)kFullLayers * GlimmerHybridKv::kFullBytes * (size_t)max_seq;
-                want = (free_b > kVramReserve + kv_need + (200ull << 20)) ? 1 : 0;
+                want = (free_b > vram_reserve() + kv_need + (200ull << 20)) ? 1 : 0;
                 if (want == 1 && df_lm_rescore <= 0) df_lm_rescore = 24;
             }
             if (want == 1 || want == 2 || want == 3) build_draft_lmq(df_lmq, lm_head, kH, lm_head_n, want, stream);
         }
 
         // The KV cache comes last and takes what is left
-        if (!kv.init(max_seq, kVramReserve)) {
+        if (!kv.init(max_seq, vram_reserve())) {
             std::fprintf(stderr, "[GLIMMER] KV allocation failed\n");
             return false;
         }
