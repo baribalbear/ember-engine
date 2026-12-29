@@ -1,0 +1,41 @@
+name: Build glimmer_worker (Windows)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'src/glimmer/**'
+      - '.github/workflows/glimmer-windows.yml'
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Same as basalt's toolchain action: only the sub-packages the build
+      # needs, and the downloaded installer cached between runs.
+      - name: Install CUDA 13.5.1
+        uses: vhrabar/cuda-toolkit@b94bc483a121f436bf549ee03ee2646fc38e068e # CUDA 13.5.1 (vhrabar's Jimver fork)
+        with:
+          id: cuda-toolkit
+          method: network
+          cuda: '13.5.1'
+          sub-packages: '["nvcc", "cudart", "crt", "nvvm", "cublas_dev", "nvrtc_dev", "visual_studio_integration"]'
+          use-github-cache: true
+
+      - name: MSVC environment
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+        with:
+          arch: x64
+
+      - name: Build glimmer_worker.exe
+        shell: cmd
+        run: src\glimmer\build_glimmer.cmd
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: glimmer_worker-windows-x64
+          path: src/glimmer/build/glimmer_worker.exe
+          if-no-files-found: error
