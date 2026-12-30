@@ -539,6 +539,7 @@ struct GlimmerRunner {
             return false;
         }
 
+        gl_wide_smem_optin<4>(); gl_wide_smem_optin<1>(); gl_wide_smem_optin<kDfLayers>(); // before any capture
         capture_graphs();
 
         size_t fb = 0, tb = 0;
@@ -1096,6 +1097,28 @@ struct GlimmerRunner {
         cudaStreamSynchronize(stream);
         pos += 2;
         return h_pred_id[1];
+    }
+
+    // Prefill check: the serving prefill (wide INT8 chunks + exact tail) over `prompt`, then the final row's fp32 logits
+    // to `out_path` in the KLD1 format (1 row). Prints "PFL_DONE <n> <prefill ms>". Byte-identical files = identical logits.
+    void prefill_logits(const std::string& out_path, const std::vector<int32_t>& prompt) {
+        reset();
+        cudaStreamSynchronize(stream);
+        const auto t0 = std::chrono::steady_clock::now();
+        prefill_prompt_exact(prompt, 0);
+        cudaStreamSynchronize(stream);
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        std::vector<float> row(lm_head_n);
+        cudaMemcpy(row.data(), d_logits_m, (size_t)lm_head_n * sizeof(float), cudaMemcpyDeviceToHost);
+        std::ofstream out(out_path, std::ios::binary);
+        if (out) {
+            out << "KLD1 1 " << lm_head_n << "\n";
+            out.write(reinterpret_cast<const char*>(row.data()), (size_t)lm_head_n * sizeof(float));
+        } else {
+            std::fprintf(stderr, "[GLIMMER] PFL: cannot open %s\n", out_path.c_str());
+        }
+        std::printf("PFL_DONE %zu %.1f\n", prompt.size(), ms);
+        std::fflush(stdout);
     }
 
     // Teacher-forcing forward over `prompt`: runs 16-row verify chunks (1-row without the draft) and appends the raw
@@ -1836,6 +1859,17 @@ int main(int argc, char** argv) {
             while (iss >> id) prompt.push_back(id);
             if (!prompt.empty()) runner.kld_logits(out_path, prompt);
             else std::printf("KLD_DONE 0\n"), std::fflush(stdout);
+            continue;
+        }
+
+        if (cmd == "PFL") { // PFL <out_path> <ids...>: prefill check, see prefill_logits
+            std::string out_path;
+            iss >> out_path;
+            std::vector<int32_t> prompt;
+            int32_t id;
+            while (iss >> id) prompt.push_back(id);
+            if (prompt.size() >= 3) runner.prefill_logits(out_path, prompt);
+            else std::printf("PFL_DONE 0 0\n"), std::fflush(stdout);
             continue;
         }
 

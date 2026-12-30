@@ -14,7 +14,8 @@ where nvcc >nul 2>&1 || (
     echo nvcc not found in PATH. Open a Developer Command Prompt with CUDA 13 installed.
     exit /b 1
 )
-nvcc -std=c++20 -O3 --use_fast_math --threads 4 -Xcompiler /EHsc,/Zc:preprocessor ^
+rem EMBER_NVCC_EXTRA: extra nvcc flags, e.g. "-DGL_WIDE_TOK=128" (old prefill tile) or "-Xptxas -v" (registers, spills)
+nvcc -std=c++20 -O3 --use_fast_math --threads 4 -Xcompiler /EHsc,/Zc:preprocessor %EMBER_NVCC_EXTRA% ^
   -gencode arch=compute_80,code=sm_80 ^
   -gencode arch=compute_86,code=sm_86 ^
   -gencode arch=compute_89,code=sm_89 ^

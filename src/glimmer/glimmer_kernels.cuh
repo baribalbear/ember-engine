@@ -18,6 +18,7 @@
 #include <cuda_runtime.h>
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
 
 namespace ember::glimmer {
 
@@ -47,7 +48,11 @@ constexpr float kOutMult     = 0.19611613513818404f;
 constexpr float kSoftcap     = 20.0f;
 
 constexpr int   kWideM       = 256;                 // prefill chunk
-constexpr int   kWideTok     = 128;                 // prefill tokens per weight read
+#ifndef GL_WIDE_TOK
+#define GL_WIDE_TOK 256                             // build with -DGL_WIDE_TOK=128 for the old tile
+#endif
+constexpr int   kWideTok     = GL_WIDE_TOK;         // prefill tokens per weight read (and per trellis decode)
+static_assert(kWideTok % 128 == 0 && kWideM % kWideTok == 0, "kWideTok: multiple of 128 that divides kWideM");
 constexpr int   kQSeg        = 512;
 constexpr int   kMaxSplit    = 8;                   // K-splits of one EXL3 GEMM
 constexpr int   kSampleTiles = 198;                 // ceil(202048 / 1024) = 198
@@ -1140,10 +1145,14 @@ struct GlWideBatch {
     }
 };
 
-// Two CTAs of 128 registers per SM, 128 rows each: one block of 256 rows leaves the Tensor Cores idle at every sync.
-constexpr int kWideOcc = 2;
+// 128 rows: two CTAs of 128 registers per SM. 256 rows: one CTA (128 accumulators per thread need up to 255 registers),
+// each trellis tile decoded once per 256 tokens instead of 128. Same MMAs in the same K order per row either way.
+constexpr int kWideOcc = (kWideTok > 128) ? 1 : 2;
 constexpr int kWideNT  = kWideTok / 8;
 constexpr int kWidePP  = 2; // tile pairs (32 inputs each) per block sync
+constexpr int kWideSxU4  = 3 * kWidePP * kWideTok * 2;   // x tiles, uint4
+constexpr int kWideWsU32 = 3 * 8 * kWidePP * 2 * 64;     // weight tiles, uint32 (24 KB)
+constexpr int kWideSmem  = kWideSxU4 * 16 + kWideWsU32 * 4; // 48 KB at 128 rows, 72 KB at 256 (dynamic opt-in)
 
 __device__ __forceinline__ void gl_cpa16(void* smem_ptr, const void* gmem_ptr, bool pred) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -1169,8 +1178,9 @@ template <int N> __device__ __forceinline__ void gl_cpa_wait() {
 template <int K_BITS, bool HALF>
 __device__ __forceinline__ void gl_wide_tiles(
     const GlWideJob& j, int tok0, int tn, int s0, int s1, // K segments [s0, s1)
-    uint4* sx,       // [3][kWidePP][kWideTok * 2] (24 KB)
+    uint4* sx,       // [3][kWidePP][kWideTok * 2] (24 KB per 128 rows)
     uint32_t* ws,    // [3][8 warps][kWidePP * 2 tiles][64] (24 KB)
+    bool hi,         // rows past tok0 + 128 are valid (else the upper n8 tiles are skipped; uniform per CTA)
     int (&c)[kWideNT][4]) {
     using Win = ember::exl3::Q4wWindow<K_BITS, HALF>;
     constexpr int T = Win::tile_u32, NW = Win::NW, NTile = 2 * kWidePP, kStages = 3;
@@ -1181,7 +1191,10 @@ __device__ __forceinline__ void gl_wide_tiles(
     const uint32_t* g = j.trellis + ((size_t)s0 * (kQSeg / 16) * tiles_n + tn) * T;
     const uint4* x = reinterpret_cast<const uint4*>(j.xq + (size_t)(tok0 + (tid >> 1)) * j.K + s0 * kQSeg) + (tid & 1);
     const float2* ratio_base = reinterpret_cast<const float2*>(j.xs + (size_t)(j.K / kQSeg + s0) * kWideM + tok0) + tid4;
+    const size_t x128 = (size_t)8 * j.K; // 128 rows of K int8, in uint4
     ws += warp * NTile * 64;
+    // n8 tile t is live unless it lies wholly in an upper 128-row half with no valid rows (skipping it changes no stored row)
+    auto live = [&](int t) { return kWideTok == 128 || t < 16 || hi; };
 
     auto issue = [&](int buf, int st) {
         const bool ok = st < steps;
@@ -1192,8 +1205,11 @@ __device__ __forceinline__ void gl_wide_tiles(
             g += stride;
         }
         #pragma unroll
-        for (int i = 0; i < kWidePP; ++i)
-            gl_cpa16(&sx[(buf * kWidePP + i) * (kWideTok * 2) + tid], x + i * 2, ok);
+        for (int i = 0; i < kWidePP; ++i) {
+            #pragma unroll
+            for (int r = 0; r < kWideTok / 128; ++r) // token (tid >> 1) + 128 r, half tid & 1
+                gl_cpa16(&sx[(buf * kWidePP + i) * (kWideTok * 2) + r * 256 + tid], x + (size_t)r * x128 + i * 2, ok);
+        }
         x += 2 * kWidePP;
         gl_cpa_commit();
     };
@@ -1208,6 +1224,7 @@ __device__ __forceinline__ void gl_wide_tiles(
             const float2* ratio = ratio_base + (size_t)(k / (kQSeg / 32 / kWidePP)) * (kWideM / 2);
             #pragma unroll
             for (int t = 0; t < kWideNT; ++t) {
+                if (!live(t)) continue;
                 const float2 r = __ldg(ratio + t * 4);
                 c[t][0] = __float2int_rn((float)c[t][0] * r.x); c[t][1] = __float2int_rn((float)c[t][1] * r.y);
                 c[t][2] = __float2int_rn((float)c[t][2] * r.x); c[t][3] = __float2int_rn((float)c[t][3] * r.y);
@@ -1228,6 +1245,7 @@ __device__ __forceinline__ void gl_wide_tiles(
             }
             #pragma unroll
             for (int t = 0; t < kWideNT; ++t) {
+                if (!live(t)) continue;
                 const uint2 b = sb[i * (kWideTok * 4) + t * 32];
                 gl_mma_m16n8k32_s8(c[t], a[0], a[1], a[2], a[3], b.x, b.y);
             }
@@ -1242,8 +1260,10 @@ void gl_exl3_wide_batch_kernel(GlWideBatch<NJ> b) {
     constexpr int TT = kWideM / kWideTok;
     const int tok0 = (blockIdx.x % TT) * kWideTok, rows = *b.valid_rows;
     if (tok0 >= rows) return;
-    __shared__ __align__(16) uint4 sx[3 * kWidePP * kWideTok * 2];
-    __shared__ __align__(16) uint32_t ws[3 * 8 * kWidePP * 2 * 64];
+    extern __shared__ __align__(16) uint4 gl_wide_smem[]; // kWideSmem bytes: sx, then ws
+    uint4*    sx = gl_wide_smem;
+    uint32_t* ws = reinterpret_cast<uint32_t*>(gl_wide_smem + kWideSxU4);
+    const bool hi = rows - tok0 > 128;
     auto locate = [&](int& split, int& tn) {
         int i = 0, blk;
         asm volatile("mov.u32 %0, %%ctaid.x;" : "=r"(blk)); // keep output pointers out of the tile loop's registers
@@ -1263,7 +1283,7 @@ void gl_exl3_wide_batch_kernel(GlWideBatch<NJ> b) {
         int split, tn, s0, s1;
         const GlWideJob j = b.job[locate(split, tn)];
         seg_range(j, split, s0, s1);
-        #define GL_WIDE_CASE(W16, KB, HLF) case W16: gl_wide_tiles<KB, HLF>(j, tok0, tn, s0, s1, sx, ws, c); break;
+        #define GL_WIDE_CASE(W16, KB, HLF) case W16: gl_wide_tiles<KB, HLF>(j, tok0, tn, s0, s1, sx, ws, hi, c); break;
         switch (j.w16) {
             GL_WIDE_CASE(32,  2, false)
             GL_WIDE_CASE(40,  2, true)
@@ -1304,9 +1324,20 @@ void gl_exl3_wide_batch_kernel(GlWideBatch<NJ> b) {
     }
 }
 
+// Dynamic shared memory above 48 KB needs a per-kernel opt-in. Runner init calls this for every NJ it launches, before
+// any graph capture; the launch calls it too, so a missed instantiation still opts in (once).
+template <int NJ>
+inline void gl_wide_smem_optin() {
+    static const cudaError_t e = (kWideSmem > 48 * 1024)
+        ? cudaFuncSetAttribute(gl_exl3_wide_batch_kernel<NJ>, cudaFuncAttributeMaxDynamicSharedMemorySize, kWideSmem)
+        : cudaSuccess;
+    if (e != cudaSuccess) std::fprintf(stderr, "[GLIMMER] wide GEMM smem opt-in (%d B) failed: %s\n", kWideSmem, cudaGetErrorString(e));
+}
+
 template <int NJ>
 inline void launch_gl_wide_batch(cudaStream_t st, const GlWideBatch<NJ>& b) {
-    gl_exl3_wide_batch_kernel<NJ><<<b.blocks(), 256, 0, st>>>(b);
+    gl_wide_smem_optin<NJ>();
+    gl_exl3_wide_batch_kernel<NJ><<<b.blocks(), 256, kWideSmem, st>>>(b);
 }
 
 // =============================================================================
