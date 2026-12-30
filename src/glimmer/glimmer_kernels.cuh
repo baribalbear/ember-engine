@@ -61,6 +61,10 @@ constexpr int   kWideM       = 256;                 // prefill chunk
 constexpr int   kWideTok     = GL_WIDE_TOK;         // prefill tokens per weight read (and per trellis decode)
 static_assert(kWideTok % 128 == 0 && kWideM % kWideTok == 0, "kWideTok: multiple of 128 that divides kWideM");
 static_assert(!GL_WIDE_SHARED || kWideTok == 256, "GL_WIDE_SHARED needs kWideTok 256");
+#ifndef GL_WIDE_CLUSTER
+#define GL_WIDE_CLUSTER 0                           // 1: 128-row CTAs in 2-CTA clusters (sm_90+), each decodes half the trellis
+#endif
+static_assert(!GL_WIDE_CLUSTER || (kWideTok == 128 && !GL_WIDE_SHARED), "GL_WIDE_CLUSTER needs kWideTok 128, no GL_WIDE_SHARED");
 constexpr int   kQSeg        = 512;
 constexpr int   kMaxSplit    = 8;                   // K-splits of one EXL3 GEMM
 constexpr int   kSampleTiles = 198;                 // ceil(202048 / 1024) = 198
@@ -1354,12 +1358,140 @@ __device__ __forceinline__ void gl_wide_tiles_sh(
 #define GL_WIDE_TILES gl_wide_tiles
 #endif
 
+#if GL_WIDE_CLUSTER
+// GL_WIDE_CLUSTER: the two 128-row CTAs of one weight block (grid neighbours 2b, 2b + 1) run as a 2-CTA cluster, still
+// two CTAs per SM (48 KB smem, 128 registers). Per stage CTA rank r loads and decodes only tile pair i = r of its warp's
+// column tile, keeps the INT8 A fragments in registers for its own MMAs and stores them into the peer's smem (DSMEM).
+// One split cluster barrier per K step: arrive after the store, own pair's MMAs, wait, peer pair's MMAs. INT32 sums of
+// the same products in the same K step, rescale points unchanged: bit-identical to gl_wide_tiles.
+__device__ __forceinline__ bool gl_cluster_pair() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    uint32_t n;
+    asm volatile("mov.u32 %0, %%cluster_nctarank;" : "=r"(n));
+    return n == 2;
+#else
+    return false;
+#endif
+}
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+__device__ __forceinline__ void gl_cluster_arrive() { asm volatile("barrier.cluster.arrive.release.aligned;\n" ::: "memory"); }
+__device__ __forceinline__ void gl_cluster_wait()   { asm volatile("barrier.cluster.wait.acquire.aligned;\n" ::: "memory"); }
+#endif
+
+constexpr int kWideClWsU32 = 3 * 8 * 2 * 64; // weight tiles of this CTA's pair: [3 stages][8 warps][2 tiles][64] (12 KB)
+constexpr int kWideClSaU4  = 2 * 8 * 32;     // the peer's decoded pair: [2 bufs][8 warps][32 lanes] (8 KB)
+static_assert(kWideClWsU32 + kWideClSaU4 * 4 <= kWideWsU32, "cluster layout fits the ws region");
+
+template <int K_BITS, bool HALF>
+__device__ __forceinline__ void gl_wide_tiles_cl(
+    const GlWideJob& j, int tok0, int tn, int s0, int s1, // K segments [s0, s1)
+    uint4* sx,       // [3][kWidePP][256] (24 KB)
+    uint32_t* ws,    // ws region: kWideClWsU32 weight tiles, then sa
+    bool act,        // tok0 < rows (else this CTA only loads, decodes and syncs for its peer; uniform per CTA)
+    int (&c)[kWideNT][4]) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    using Win = ember::exl3::Q4wWindow<K_BITS, HALF>;
+    constexpr int T = Win::tile_u32, NW = Win::NW, NTile = 2 * kWidePP, kStages = 3;
+    static_assert(kWidePP == 2, "each CTA of the pair loads and decodes one tile pair per stage");
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, group = lane >> 2, tid4 = lane & 3;
+    uint32_t rank;
+    asm volatile("mov.u32 %0, %%cluster_ctarank;" : "=r"(rank));
+    const Win win(lane);
+    const int tiles_n = j.N >> 4, steps = (s1 - s0) * (kQSeg / 32 / kWidePP);
+    const uint32_t stride = (uint32_t)tiles_n * T;
+    const uint32_t* g = j.trellis + ((size_t)s0 * (kQSeg / 16) * tiles_n + tn) * T + (size_t)(rank * 2) * stride;
+    const uint4* x = reinterpret_cast<const uint4*>(j.xq + (size_t)(tok0 + (tid >> 1)) * j.K + s0 * kQSeg) + (tid & 1);
+    const float2* ratio_base = reinterpret_cast<const float2*>(j.xs + (size_t)(j.K / kQSeg + s0) * kWideM + tok0) + tid4;
+    uint32_t* wsw = ws + warp * 2 * 64;
+    const uint4* sa = reinterpret_cast<const uint4*>(ws + kWideClWsU32) + warp * 32 + lane;
+    uint32_t peer_sa;
+    {
+        const uint32_t s = (uint32_t)__cvta_generic_to_shared(sa);
+        asm volatile("mapa.shared::cluster.u32 %0, %1, %2;" : "=r"(peer_sa) : "r"(s), "r"(rank ^ 1u));
+    }
+
+    auto issue = [&](int buf, int st) {
+        const bool ok = st < steps;
+        uint32_t* wp = wsw + buf * (8 * 2 * 64);
+        #pragma unroll
+        for (int u = 0; u < 2; ++u)
+            if (lane < T / 4) gl_cpa16(wp + u * 64 + lane * 4, g + u * stride + lane * 4, ok);
+        g += NTile * stride;
+        #pragma unroll
+        for (int i = 0; i < kWidePP; ++i) // token tid >> 1, half tid & 1
+            gl_cpa16(&sx[(buf * kWidePP + i) * (kWideTok * 2) + tid], x + i * 2, ok && act);
+        x += 2 * kWidePP;
+        gl_cpa_commit();
+    };
+    gl_cluster_arrive(); // the peer is running before any DSMEM store
+    gl_cluster_wait();
+    issue(0, 0);
+    issue(1, 1);
+    #pragma unroll 1
+    for (int k = 0; k < steps; ++k) {
+        gl_cpa_wait<1>();
+        __syncthreads();
+        issue((k + 2) % kStages, k + 2);
+        if (act && k > 0 && (k & (kQSeg / 32 / kWidePP - 1)) == 0) {
+            const float2* ratio = ratio_base + (size_t)(k / (kQSeg / 32 / kWidePP)) * (kWideM / 2);
+            #pragma unroll
+            for (int t = 0; t < kWideNT; ++t) {
+                const float2 r = __ldg(ratio + t * 4);
+                c[t][0] = __float2int_rn((float)c[t][0] * r.x); c[t][1] = __float2int_rn((float)c[t][1] * r.y);
+                c[t][2] = __float2int_rn((float)c[t][2] * r.x); c[t][3] = __float2int_rn((float)c[t][3] * r.y);
+            }
+        }
+        const int buf = k % kStages;
+        uint32_t a[4];
+        {
+            const uint32_t* wb = wsw + buf * (8 * 2 * 64);
+            #pragma unroll
+            for (int t = 0; t < 2; ++t) {
+                uint32_t q[NW];
+                #pragma unroll
+                for (int n = 0; n < NW; ++n) q[n] = wb[t * 64 + win.at[n]];
+                win.decode_s8(q, a[2 * t], a[2 * t + 1]);
+            }
+        }
+        // sa buffer k & 1: the peer writes it again only at step k + 2, after its wait at k + 1, i.e. after this CTA's
+        // arrive at k + 1, which follows this step's reads (release orders them).
+        asm volatile("st.shared::cluster.v4.u32 [%0], {%1, %2, %3, %4};"
+                     :: "r"(peer_sa + (uint32_t)((k & 1) * (8 * 32 * 16))), "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]) : "memory");
+        gl_cluster_arrive();
+        const uint2* sb = reinterpret_cast<const uint2*>(sx + buf * kWidePP * (kWideTok * 2)) + group * 4 + tid4;
+        if (act) {
+            #pragma unroll
+            for (int t = 0; t < kWideNT; ++t) {
+                const uint2 b = sb[rank * (kWideTok * 4) + t * 32];
+                gl_mma_m16n8k32_s8(c[t], a[0], a[1], a[2], a[3], b.x, b.y);
+            }
+        }
+        gl_cluster_wait();
+        if (act) {
+            const uint4 p = sa[(k & 1) * (8 * 32)];
+            #pragma unroll
+            for (int t = 0; t < kWideNT; ++t) {
+                const uint2 b = sb[(rank ^ 1u) * (kWideTok * 4) + t * 32];
+                gl_mma_m16n8k32_s8(c[t], p.x, p.y, p.z, p.w, b.x, b.y);
+            }
+        }
+    }
+    gl_cpa_wait<0>();
+#endif
+}
+#endif
+
 template <int NJ>
 __global__ __launch_bounds__(kWideThreads, kWideOcc)
 void gl_exl3_wide_batch_kernel(GlWideBatch<NJ> b) {
     constexpr int TT = kWideM / kWideTok;
     const int tok0 = (blockIdx.x % TT) * kWideTok, rows = *b.valid_rows;
+#if GL_WIDE_CLUSTER
+    const bool cl = gl_cluster_pair(); // cluster rank = blockIdx.x & 1 = token half; both CTAs stay for the peer
+    if ((cl ? tok0 - (int)(blockIdx.x & 1) * kWideTok : tok0) >= rows) return;
+#else
     if (tok0 >= rows) return;
+#endif
     extern __shared__ __align__(16) uint4 gl_wide_smem[]; // kWideSmem bytes: sx, then ws
     uint4*    sx = gl_wide_smem;
     uint32_t* ws = reinterpret_cast<uint32_t*>(gl_wide_smem + kWideSxU4);
@@ -1383,7 +1515,14 @@ void gl_exl3_wide_batch_kernel(GlWideBatch<NJ> b) {
         int split, tn, s0, s1;
         const GlWideJob j = b.job[locate(split, tn)];
         seg_range(j, split, s0, s1);
+#if GL_WIDE_CLUSTER
+        #define GL_WIDE_CASE(W16, KB, HLF) case W16: \
+            if (cl) gl_wide_tiles_cl<KB, HLF>(j, tok0, tn, s0, s1, sx, ws, tok0 < rows, c); \
+            else    gl_wide_tiles<KB, HLF>(j, tok0, tn, s0, s1, sx, ws, hi, c); \
+            break;
+#else
         #define GL_WIDE_CASE(W16, KB, HLF) case W16: GL_WIDE_TILES<KB, HLF>(j, tok0, tn, s0, s1, sx, ws, hi, c); break;
+#endif
         switch (j.w16) {
             GL_WIDE_CASE(32,  2, false)
             GL_WIDE_CASE(40,  2, true)
@@ -1438,6 +1577,29 @@ inline void gl_wide_smem_optin() {
 template <int NJ>
 inline void launch_gl_wide_batch(cudaStream_t st, const GlWideBatch<NJ>& b) {
     gl_wide_smem_optin<NJ>();
+#if GL_WIDE_CLUSTER
+    static const bool cl = [] {
+        int d = 0, cc = 0;
+        cudaGetDevice(&d);
+        cudaDeviceGetAttribute(&cc, cudaDevAttrComputeCapabilityMajor, d);
+        std::fprintf(stderr, "[GLIMMER] wide GEMM: %s\n", cc >= 9 ? "2-CTA clusters (GL_WIDE_CLUSTER)" : "no clusters below sm_90, plain 128-row tiles");
+        return cc >= 9;
+    }();
+    if (cl) {
+        static_assert((kWideM / kWideTok) % 2 == 0, "a cluster pairs the two row tiles of one weight block");
+        cudaLaunchAttribute at[1] = {};
+        at[0].id = cudaLaunchAttributeClusterDimension;
+        at[0].val.clusterDim.x = 2; at[0].val.clusterDim.y = 1; at[0].val.clusterDim.z = 1;
+        cudaLaunchConfig_t cfg = {};
+        cfg.gridDim = dim3((unsigned)b.blocks()); cfg.blockDim = dim3(kWideThreads);
+        cfg.dynamicSmemBytes = kWideSmem; cfg.stream = st; cfg.attrs = at; cfg.numAttrs = 1;
+        const cudaError_t e = cudaLaunchKernelEx(&cfg, gl_exl3_wide_batch_kernel<NJ>, b);
+        if (e == cudaSuccess) return;
+        (void)cudaGetLastError();
+        static bool warned = false;
+        if (!warned) { warned = true; std::fprintf(stderr, "[GLIMMER] wide GEMM cluster launch failed (%s), plain launch\n", cudaGetErrorString(e)); }
+    }
+#endif
     gl_exl3_wide_batch_kernel<NJ><<<b.blocks(), kWideThreads, kWideSmem, st>>>(b);
 }
 
