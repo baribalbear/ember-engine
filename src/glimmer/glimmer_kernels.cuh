@@ -49,7 +49,7 @@ constexpr float kSoftcap     = 20.0f;
 
 constexpr int   kWideM       = 256;                 // prefill chunk
 #ifndef GL_WIDE_TOK
-#define GL_WIDE_TOK 256                             // build with -DGL_WIDE_TOK=128 for the old tile
+#define GL_WIDE_TOK 128                             // 256: bit-identical but ~17% slower prefill on lair (2026-12-31)
 #endif
 constexpr int   kWideTok     = GL_WIDE_TOK;         // prefill tokens per weight read (and per trellis decode)
 static_assert(kWideTok % 128 == 0 && kWideM % kWideTok == 0, "kWideTok: multiple of 128 that divides kWideM");

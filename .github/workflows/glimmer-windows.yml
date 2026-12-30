@@ -30,29 +30,26 @@ jobs:
         with:
           arch: x64
 
-      # Baseline for pfl_check.ps1: the old 128-token prefill tile, same source otherwise.
-      - name: Build gw128.exe (kWideTok 128)
-        shell: cmd
-        env:
-          EMBER_NVCC_EXTRA: -DGL_WIDE_TOK=128
-        run: |
-          call src\glimmer\build_glimmer.cmd || exit /b 1
-          copy /y src\glimmer\build\glimmer_worker.exe src\glimmer\build\gw128.exe
-
-      - name: Build glimmer_worker.exe (ptxas report of the wide prefill GEMM)
+      # Experimental 256-token prefill tile for pfl_check.ps1 A/B (bit-identical, ~17% slower on lair 2026-12-31).
+      - name: Build gw256.exe (kWideTok 256, ptxas report of the wide prefill GEMM)
         shell: pwsh
         env:
-          EMBER_NVCC_EXTRA: -Xptxas -v
+          EMBER_NVCC_EXTRA: -DGL_WIDE_TOK=256 -Xptxas -v
         run: |
           cmd /c src\glimmer\build_glimmer.cmd 2>&1 | Tee-Object build.log | Select-Object -Last 1
           if ($LASTEXITCODE) { exit 1 }
           Select-String -Path build.log -Pattern 'wide_batch_kernel.*sm_120a' -Context 0,3 | Select-Object -First 3
+          Copy-Item src\glimmer\build\glimmer_worker.exe src\glimmer\build\gw256.exe
+
+      - name: Build glimmer_worker.exe
+        shell: cmd
+        run: src\glimmer\build_glimmer.cmd
 
       - uses: actions/upload-artifact@v4
         with:
           name: glimmer_worker-windows-x64
           path: |
             src/glimmer/build/glimmer_worker.exe
-            src/glimmer/build/gw128.exe
+            src/glimmer/build/gw256.exe
             src/glimmer/pfl_check.ps1
           if-no-files-found: error
