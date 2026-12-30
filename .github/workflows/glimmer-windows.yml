@@ -41,6 +41,17 @@ jobs:
           Select-String -Path build.log -Pattern 'wide_batch_kernel.*sm_120a' -Context 0,3 | Select-Object -First 3
           Copy-Item src\glimmer\build\glimmer_worker.exe src\glimmer\build\gw256.exe
 
+      # 256-row CTA, 512 threads, trellis decoded once per stage into smem (bit-identical to 128).
+      - name: Build gwshared.exe (GL_WIDE_SHARED, ptxas report of the wide prefill GEMM)
+        shell: pwsh
+        env:
+          EMBER_NVCC_EXTRA: -DGL_WIDE_SHARED=1 -Xptxas -v
+        run: |
+          cmd /c src\glimmer\build_glimmer.cmd 2>&1 | Tee-Object build.log | Select-Object -Last 1
+          if ($LASTEXITCODE) { exit 1 }
+          Select-String -Path build.log -Pattern 'wide_batch_kernel.*sm_120a' -Context 0,3 | Select-Object -First 3
+          Copy-Item src\glimmer\build\glimmer_worker.exe src\glimmer\build\gwshared.exe
+
       - name: Build glimmer_worker.exe
         shell: cmd
         run: src\glimmer\build_glimmer.cmd
@@ -51,5 +62,6 @@ jobs:
           path: |
             src/glimmer/build/glimmer_worker.exe
             src/glimmer/build/gw256.exe
+            src/glimmer/build/gwshared.exe
             src/glimmer/pfl_check.ps1
           if-no-files-found: error

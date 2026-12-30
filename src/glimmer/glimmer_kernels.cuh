@@ -48,11 +48,19 @@ constexpr float kOutMult     = 0.19611613513818404f;
 constexpr float kSoftcap     = 20.0f;
 
 constexpr int   kWideM       = 256;                 // prefill chunk
+#ifndef GL_WIDE_SHARED
+#define GL_WIDE_SHARED 0                            // 1: 256-row CTA of 512 threads, trellis decoded once to INT8 in smem
+#endif
 #ifndef GL_WIDE_TOK
+#if GL_WIDE_SHARED
+#define GL_WIDE_TOK 256
+#else
 #define GL_WIDE_TOK 128                             // 256: bit-identical but ~17% slower prefill on lair (2026-12-31)
+#endif
 #endif
 constexpr int   kWideTok     = GL_WIDE_TOK;         // prefill tokens per weight read (and per trellis decode)
 static_assert(kWideTok % 128 == 0 && kWideM % kWideTok == 0, "kWideTok: multiple of 128 that divides kWideM");
+static_assert(!GL_WIDE_SHARED || kWideTok == 256, "GL_WIDE_SHARED needs kWideTok 256");
 constexpr int   kQSeg        = 512;
 constexpr int   kMaxSplit    = 8;                   // K-splits of one EXL3 GEMM
 constexpr int   kSampleTiles = 198;                 // ceil(202048 / 1024) = 198
@@ -1147,12 +1155,17 @@ struct GlWideBatch {
 
 // 128 rows: two CTAs of 128 registers per SM. 256 rows: one CTA (128 accumulators per thread need up to 255 registers),
 // each trellis tile decoded once per 256 tokens instead of 128. Same MMAs in the same K order per row either way.
+// GL_WIDE_SHARED: 256 rows, 512 threads, one CTA per SM (16 warps, as two 128-row CTAs). Warps w and w + 8 own the same
+// 16 columns, tokens 0-127 and 128-255; each decodes half of the stage's trellis tiles into INT8 A fragments in smem
+// and both run their MMAs off it, so each tile is decoded once per 256 tokens at 64 accumulators per thread.
+constexpr int kWideThreads = GL_WIDE_SHARED ? 512 : 256;
 constexpr int kWideOcc = (kWideTok > 128) ? 1 : 2;
-constexpr int kWideNT  = kWideTok / 8;
+constexpr int kWideNT  = GL_WIDE_SHARED ? 16 : kWideTok / 8; // n8 token tiles per thread
 constexpr int kWidePP  = 2; // tile pairs (32 inputs each) per block sync
 constexpr int kWideSxU4  = 3 * kWidePP * kWideTok * 2;   // x tiles, uint4
 constexpr int kWideWsU32 = 3 * 8 * kWidePP * 2 * 64;     // weight tiles, uint32 (24 KB)
-constexpr int kWideSmem  = kWideSxU4 * 16 + kWideWsU32 * 4; // 48 KB at 128 rows, 72 KB at 256 (dynamic opt-in)
+constexpr int kWideSaU4  = GL_WIDE_SHARED ? 8 * kWidePP * 32 : 0; // decoded A fragments [8 col tiles][kWidePP][32 lanes] (8 KB)
+constexpr int kWideSmem  = kWideSxU4 * 16 + kWideWsU32 * 4 + kWideSaU4 * 16; // 48 KB / 72 KB at 256 / 80 KB shared (opt-in)
 
 __device__ __forceinline__ void gl_cpa16(void* smem_ptr, const void* gmem_ptr, bool pred) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -1254,8 +1267,95 @@ __device__ __forceinline__ void gl_wide_tiles(
     gl_cpa_wait<0>();
 }
 
+#if GL_WIDE_SHARED
+// Same MMAs in the same K order and the same rescale points per row as gl_wide_tiles; only who decodes changes.
+template <int K_BITS, bool HALF>
+__device__ __forceinline__ void gl_wide_tiles_sh(
+    const GlWideJob& j, int tok0, int tn, int s0, int s1, // K segments [s0, s1)
+    uint4* sx,       // [3][kWidePP][512] (48 KB)
+    uint32_t* ws,    // [3][8 col tiles][kWidePP * 2 tiles][64] (24 KB), then sa [8][kWidePP][32] uint4 (8 KB)
+    bool hi,         // rows past tok0 + 128 are valid (else warps 8-15 only load and decode; uniform per CTA)
+    int (&c)[kWideNT][4]) {
+    using Win = ember::exl3::Q4wWindow<K_BITS, HALF>;
+    constexpr int T = Win::tile_u32, NW = Win::NW, NTile = 2 * kWidePP, kStages = 3;
+    static_assert(kWidePP == 2, "each token half loads and decodes one tile pair per stage");
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, group = lane >> 2, tid4 = lane & 3;
+    const int h = warp >> 3, ct = warp & 7; // token half, column tile
+    const bool act = h == 0 || hi;
+    const Win win(lane);
+    const int tiles_n = j.N >> 4, steps = (s1 - s0) * (kQSeg / 32 / kWidePP);
+    const uint32_t stride = (uint32_t)tiles_n * T;
+    uint4* sa = reinterpret_cast<uint4*>(ws + kWideWsU32) + ct * (kWidePP * 32) + lane;
+    const uint32_t* g = j.trellis + ((size_t)s0 * (kQSeg / 16) * tiles_n + tn) * T + (size_t)(h * 2) * stride;
+    const uint4* x = reinterpret_cast<const uint4*>(j.xq + (size_t)(tok0 + (tid >> 1)) * j.K + s0 * kQSeg) + (tid & 1);
+    const float2* ratio_base = reinterpret_cast<const float2*>(j.xs + (size_t)(j.K / kQSeg + s0) * kWideM + tok0 + h * 128) + tid4;
+    const bool xok = tid < 256 || hi;
+    ws += ct * NTile * 64 + h * 2 * 64; // this half's tile pair (i = h) of its column tile
+
+    auto issue = [&](int buf, int st) {
+        const bool ok = st < steps;
+        uint32_t* wp = ws + buf * (8 * NTile * 64);
+        #pragma unroll
+        for (int u = 0; u < 2; ++u)
+            if (lane < T / 4) gl_cpa16(wp + u * 64 + lane * 4, g + u * stride + lane * 4, ok);
+        g += NTile * stride;
+        #pragma unroll
+        for (int i = 0; i < kWidePP; ++i) // token tid >> 1, half tid & 1
+            gl_cpa16(&sx[(buf * kWidePP + i) * (kWideTok * 2) + tid], x + i * 2, ok && xok);
+        x += 2 * kWidePP;
+        gl_cpa_commit();
+    };
+    issue(0, 0);
+    issue(1, 1);
+    #pragma unroll 1
+    for (int k = 0; k < steps; ++k) {
+        gl_cpa_wait<1>();
+        __syncthreads(); // stage k landed; every warp is done with sa of step k - 1
+        issue((k + 2) % kStages, k + 2);
+        const int buf = k % kStages;
+        {
+            const uint32_t* wb = ws + buf * (8 * NTile * 64);
+            uint32_t a[4];
+            #pragma unroll
+            for (int t = 0; t < 2; ++t) {
+                uint32_t q[NW];
+                #pragma unroll
+                for (int n = 0; n < NW; ++n) q[n] = wb[t * 64 + win.at[n]];
+                win.decode_s8(q, a[2 * t], a[2 * t + 1]);
+            }
+            sa[h * 32] = make_uint4(a[0], a[1], a[2], a[3]);
+        }
+        __syncthreads(); // both tile pairs of every column tile decoded
+        if (!act) continue;
+        if (k > 0 && (k & (kQSeg / 32 / kWidePP - 1)) == 0) {
+            const float2* ratio = ratio_base + (size_t)(k / (kQSeg / 32 / kWidePP)) * (kWideM / 2);
+            #pragma unroll
+            for (int t = 0; t < kWideNT; ++t) {
+                const float2 r = __ldg(ratio + t * 4);
+                c[t][0] = __float2int_rn((float)c[t][0] * r.x); c[t][1] = __float2int_rn((float)c[t][1] * r.y);
+                c[t][2] = __float2int_rn((float)c[t][2] * r.x); c[t][3] = __float2int_rn((float)c[t][3] * r.y);
+            }
+        }
+        const uint2* sb = reinterpret_cast<const uint2*>(sx + buf * kWidePP * (kWideTok * 2)) + h * 16 * 32 + group * 4 + tid4;
+        #pragma unroll
+        for (int i = 0; i < kWidePP; ++i) {
+            const uint4 a = sa[i * 32];
+            #pragma unroll
+            for (int t = 0; t < kWideNT; ++t) {
+                const uint2 b = sb[i * (kWideTok * 4) + t * 32];
+                gl_mma_m16n8k32_s8(c[t], a.x, a.y, a.z, a.w, b.x, b.y);
+            }
+        }
+    }
+    gl_cpa_wait<0>();
+}
+#define GL_WIDE_TILES gl_wide_tiles_sh
+#else
+#define GL_WIDE_TILES gl_wide_tiles
+#endif
+
 template <int NJ>
-__global__ __launch_bounds__(256, kWideOcc)
+__global__ __launch_bounds__(kWideThreads, kWideOcc)
 void gl_exl3_wide_batch_kernel(GlWideBatch<NJ> b) {
     constexpr int TT = kWideM / kWideTok;
     const int tok0 = (blockIdx.x % TT) * kWideTok, rows = *b.valid_rows;
@@ -1271,7 +1371,7 @@ void gl_exl3_wide_batch_kernel(GlWideBatch<NJ> b) {
         for (int n; i < b.n - 1 && blk >= (n = (b.job[i].N >> 7) * b.job[i].split); ++i) blk -= n;
         const int nblk = b.job[i].N >> 7;
         split = blk / nblk;
-        tn    = (blk - split * nblk) * 8 + (threadIdx.x >> 5);
+        tn    = (blk - split * nblk) * 8 + ((threadIdx.x >> 5) & 7);
         return i;
     };
     auto seg_range = [](const GlWideJob& j, int split, int& s0, int& s1) {
@@ -1283,7 +1383,7 @@ void gl_exl3_wide_batch_kernel(GlWideBatch<NJ> b) {
         int split, tn, s0, s1;
         const GlWideJob j = b.job[locate(split, tn)];
         seg_range(j, split, s0, s1);
-        #define GL_WIDE_CASE(W16, KB, HLF) case W16: gl_wide_tiles<KB, HLF>(j, tok0, tn, s0, s1, sx, ws, hi, c); break;
+        #define GL_WIDE_CASE(W16, KB, HLF) case W16: GL_WIDE_TILES<KB, HLF>(j, tok0, tn, s0, s1, sx, ws, hi, c); break;
         switch (j.w16) {
             GL_WIDE_CASE(32,  2, false)
             GL_WIDE_CASE(40,  2, true)
@@ -1303,11 +1403,12 @@ void gl_exl3_wide_batch_kernel(GlWideBatch<NJ> b) {
     const GlWideJob j = b.job[locate(split, tn)];
     seg_range(j, split, s0, s1);
     const int lane = threadIdx.x & 31, col = tn * 16 + (lane >> 2), segs = j.K / kQSeg;
+    const int row0 = tok0 + (GL_WIDE_SHARED ? (threadIdx.x >> 8) * 128 : 0); // token half of warps 8-15
     #pragma unroll
     for (int t = 0; t < kWideNT; ++t) {
         #pragma unroll
         for (int r = 0; r < 2; ++r) {
-            const int m = tok0 + t * 8 + (lane & 3) * 2 + r;
+            const int m = row0 + t * 8 + (lane & 3) * 2 + r;
             if (m >= rows) continue;
             const float u = j.xs[(size_t)(s1 - 1) * kWideM + m] * ember::exl3::kCb8Scale;
             const float d0 = (float)c[t][r] * u, d1 = (float)c[t][r + 2] * u;
@@ -1337,7 +1438,7 @@ inline void gl_wide_smem_optin() {
 template <int NJ>
 inline void launch_gl_wide_batch(cudaStream_t st, const GlWideBatch<NJ>& b) {
     gl_wide_smem_optin<NJ>();
-    gl_exl3_wide_batch_kernel<NJ><<<b.blocks(), 256, kWideSmem, st>>>(b);
+    gl_exl3_wide_batch_kernel<NJ><<<b.blocks(), kWideThreads, kWideSmem, st>>>(b);
 }
 
 // =============================================================================
